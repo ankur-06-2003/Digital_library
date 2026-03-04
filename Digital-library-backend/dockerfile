@@ -1,0 +1,85 @@
+# ========================================
+# Stage 1 — Vendor (Composer Install)
+# ========================================
+FROM php:8.2-cli-alpine AS vendor
+
+# Copy Composer from the official image
+COPY --from=composer:2.7 /usr/bin/composer /usr/bin/composer
+
+WORKDIR /app
+
+# Copy only composer files (better layer caching)
+COPY composer.json composer.lock ./
+
+# Install dependencies
+# --ignore-platform-reqs helps bypass errors if some PHP extensions 
+# aren't installed in this minimal base stage yet
+RUN composer install \
+    --no-dev \
+    --no-interaction \
+    --no-progress \
+    --no-scripts \
+    --prefer-dist \
+    --ignore-platform-reqs
+
+# ========================================
+# Stage 2 — Production PHP Image
+# ========================================
+FROM php:8.2-cli-alpine AS production
+
+# Install system dependencies
+RUN apk add --no-cache \
+    bash \
+    git \
+    curl \
+    unzip \
+    libpng-dev \
+    libjpeg-turbo-dev \
+    freetype-dev \
+    icu-dev \
+    oniguruma-dev \
+    libzip-dev \
+    zip
+
+# Install PHP extensions required by Laravel
+RUN docker-php-ext-configure gd \
+        --with-freetype \
+        --with-jpeg \
+    && docker-php-ext-install \
+        pdo \
+        pdo_mysql \
+        mbstring \
+        bcmath \
+        gd \
+        intl \
+        zip \
+        exif \
+        pcntl
+
+# Bring in Composer from the official image so we can run dump-autoload later
+COPY --from=composer:2.7 /usr/bin/composer /usr/bin/composer
+
+# Set working directory
+WORKDIR /var/www
+
+# Copy installed vendor folder from Stage 1
+COPY --from=vendor /app/vendor ./vendor
+
+# Copy application files
+COPY . .
+
+# Run Composer dump-autoload and Laravel optimizations
+RUN composer dump-autoload --optimize \
+    && php artisan config:clear \
+    && php artisan route:clear \
+    && php artisan view:clear
+
+# Fix permissions
+RUN chown -R www-data:www-data /var/www \
+    && chmod -R 775 storage bootstrap/cache
+
+# Expose port (if using artisan serve)
+EXPOSE 8000
+
+# Default command (for docker-compose artisan serve)
+CMD ["php", "artisan", "serve", "--host=0.0.0.0", "--port=8000"]

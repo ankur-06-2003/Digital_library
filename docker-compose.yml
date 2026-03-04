@@ -1,0 +1,101 @@
+version: '3.9'
+services:
+  # ==============================
+  # Laravel Backend (PHP)
+  # ==============================
+  backend:
+    build:
+      context: ./Digital-library-backend
+      target: production
+    container_name: laravel_backend
+    restart: unless-stopped
+    command: php artisan serve --host=0.0.0.0 --port=8000
+    ports:
+      - "8000:8000"
+    depends_on:
+      - mysql
+      - redis
+    networks:
+      - app_network
+
+  # ==============================
+  # Frontend
+  # ==============================
+  frontend:
+    build:
+      context: ./digital-Library
+    container_name: frontend_app
+    restart: unless-stopped
+    ports:
+      - "5173:80"
+    networks:
+      - app_network
+
+  # ==============================
+  # MySQL
+  # ==============================
+  mysql:
+    image: mysql:8.0
+    container_name: mysql_db
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: rootpassword
+      MYSQL_DATABASE: library
+      MYSQL_USER: laravel
+      MYSQL_PASSWORD: laravelpassword
+    volumes:
+      - mysql_data:/var/lib/mysql
+    networks:
+      - app_network
+
+  # ==============================
+  # Redis
+  # ==============================
+  redis:
+    image: redis:7-alpine
+    container_name: redis_cache
+    restart: unless-stopped
+    command: redis-server --requirepass redispassword
+    volumes:
+      - redis_data:/data
+    networks:
+      - app_network
+
+  # ==============================
+  # Queue Worker
+  # ==============================
+  queue:
+    build:
+      context: ./Digital-library-backend
+      target: production
+    container_name: laravel_queue
+    restart: unless-stopped
+    command: php artisan queue:work --tries=3 --timeout=90
+    depends_on:
+      - redis
+      - mysql
+    networks:
+      - app_network
+
+  # ==============================
+  # Scheduler
+  # ==============================
+  scheduler:
+    build:
+      context: ./Digital-library-backend
+      target: production
+    container_name: laravel_scheduler
+    restart: unless-stopped
+    command: sh -c "while true; do php artisan schedule:run --no-interaction; sleep 60; done"
+    depends_on:
+      - backend
+    networks:
+      - app_network
+
+volumes:
+  mysql_data:
+  redis_data:
+
+networks:
+  app_network:
+    driver: bridge

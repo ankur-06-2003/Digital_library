@@ -1,0 +1,616 @@
+<?php
+
+namespace App\Http\Controllers;
+
+use Illuminate\Http\Request;
+use App\Models\Book;
+use App\Models\Course;
+use App\Models\IssuedBook; // Add this import to use the IssuedBook model
+use Illuminate\Validation\Rule;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Cache;
+use App\Models\User;
+
+class booksContoller extends Controller
+{
+    //
+    public function getBooks(Request $request)
+    {
+        try {
+            // Get query parameters
+            $courseId = $request->query('course_id');
+            $semester = $request->query('semester');
+            
+            // Create a cache key based on query parameters
+            $cacheKey = "books_" . ($courseId ?? 'all') . "_" . ($semester ?? 'all');
+            
+            // Get data from cache or execute query (cache for 30 minutes)
+            $books = Cache::remember($cacheKey, 1800, function () use ($courseId, $semester) {
+                // Start query builder
+                $query = Book::query();
+                
+                // Apply filters if provided
+                if ($courseId) {
+                    $query->where('course_id', $courseId);
+                }
+                
+                
+                // Select only needed fields and optimize query
+                return $query->select([
+                    'book_id', 'title', 'author', 'isbn', 'description', 
+                    'publisher', 'publication_year', 'quantity', 
+                    'available_quantity', 'shelf_location', 'category', 
+                    'course_id', 'is_available'
+                ])->get();
+            });
+            
+            return response()->json([
+                'status' => true,
+                'message' => 'Books retrieved successfully',
+                'data' => $books
+            ], 200);
+        } catch (\Throwable $th) {
+            return response()->json([
+                'status' => false,
+                'message' => 'Server error',
+                'error' => $th->getMessage()
+            ], 500);
+        }
+    }
+    public function addBooks(Request $request)
+    {
+        try {
+            // Check if a file was uploaded
+            if ($request->hasFile('file')) {
+                $file = $request->file('file');
+                
+                // Validate the file
+                if (!$file->isValid()) {
+                    return response()->json([
+                        'status' => false,
+                        'message' => 'Invalid file upload'
+                    ], 400);
+                }
+                
+            }
+
+            // Log the incoming course_id for debugging
+            \Log::info('Received course_id: ' . $request->course_id);
+            
+            // First, check if the course exists - using trim to remove any whitespace
+            $courseId = trim($request->course_id);
+            $course = Course::where('course_id', $courseId)->first();
+            
+            // If not found with exact match, try case-insensitive search
+            if (!$course) {
+                $course = Course::whereRaw('LOWER(course_id) = ?', [strtolower($courseId)])->first();
+            }
+            
+            if (!$course) {
+                // Log available courses for debugging
+                $availableCourses = Course::pluck('course_id')->toArray();
+                \Log::info('Available courses: ' . implode(', ', $availableCourses));
+                
+                return response()->json([
+                
+                    'available_codes' => $availableCourses // Show available codes in response
+                ], 404);
+            }
+            
+            
+            // Proceed with book validation
+            $validatedData = $request->validate([
+                'title' => 'required|string|max:255',
+                'author' => 'required|string|max:255',
+                'isbn' => 'required|string|max:13|unique:books,isbn',
+                'description' => 'nullable|string',
+                'publisher' => 'nullable|string|max:255',
+                'publication_year' => 'nullable|integer',
+                'quantity' => 'required|integer|min:0',
+                'available_quantity' => 'required|integer|min:0|lte:quantity',
+                'shelf_location' => 'nullable|string|max:50',
+                'category' => 'nullable|string|max:100',
+                'course_id' => 'required|string|exists:courses,course_id',
+                'is_available' => 'boolean',
+            ]);
+            
+            $book = Book::create($validatedData);
+            
+            // Clear cache for this course and semester
+            $this->clearBookCache($book->course_id, $book->semester);
+            
+            return response()->json([
+                'status' => true,
+                'message' => 'Book added successfully',
+                'data' => $book
+            ], 201);
+        } catch (\Throwable $th) {
+            return response()->json([
+                'status' => false,
+                'message' => 'Server error',
+                'error' => $th->getMessage()
+            ], 500);
+        }
+    }
+    public function updateBooks(Request $request, $id)
+    {
+        try {
+            // Find the book
+            $book = Book::find($id);
+            if (!$book) {
+                return response()->json([
+                    'status' => false,
+                    'message' => 'Book not found'
+                ], 404);
+            }
+            
+            // Store original course code and semester for cache clearing
+            $originalcourseId = $book->course_id;
+            $originalSemester = $book->semester;
+            
+            // Check if a file was uploaded
+            if ($request->hasFile('file')) {
+                $file = $request->file('file');
+                
+                // Validate the file
+                if (!$file->isValid()) {
+                    return response()->json([
+                        'status' => false,
+                        'message' => 'Invalid file upload'
+                    ], 400);
+                }
+                
+                // Create a new multipart form request to the file upload service
+                $response = Http::attach(
+                    'file', 
+                    file_get_contents($file->getRealPath()),
+                    $file->getClientOriginalName()
+                )->post('https://file-upload-eaky.onrender.com/upload');
+                
+                // Check if the upload was successful
+                if (!$response->successful()) {
+                    return response()->json([
+                        'status' => false,
+                        'message' => 'Failed to upload file to server',
+                        'error' => $response->body()
+                    ], 500);
+                }
+                
+                // Get the file URL from the response
+                $responseData = $response->json();
+                if (!isset($responseData['url'])) {
+                    return response()->json([
+                        'status' => false,
+                        'message' => 'Invalid response from file server',
+                        'error' => $responseData
+                    ], 500);
+                }
+                
+                // Set the file URL in the request data
+                $request->merge(['file_path' => $responseData['url']]);
+            }
+            
+            $book->update($request->all());
+            
+            // Clear cache for both original and new course/semester combinations
+            $this->clearBookCache($originalcourseId, $originalSemester);
+            if ($request->has('course_id') || $request->has('semester')) {
+                $this->clearBookCache($book->course_id, $book->semester);
+            }
+            
+            // Clear the specific book's cache if it was cached individually
+            Cache::forget("book_{$id}");
+            
+            return response()->json([
+                'status' => true,
+                'message' => 'Book updated successfully',
+                'data' => $book
+            ], 200);
+        } catch (\Throwable $th) {
+            return response()->json([
+                'status' => false,
+                'message' => 'Server error',
+                'error' => $th->getMessage()
+            ], 500);
+        }
+    }
+    public function deleteBooks($id)
+    {
+        try {
+            //code...
+            $book = Book::find($id);
+            if (!$book) {
+                return response()->json([
+                    'status' => false,
+                    'message' => 'Book not found'
+                ], 404);
+            }
+            
+            // Store course/semester before deletion to clear cache after
+            $courseId = $book->course_id;
+            $semester = $book->semester;
+            
+            $book->delete();
+            
+            // Clear related caches
+            $this->clearBookCache($courseId, $semester);
+            Cache::forget("book_{$id}");
+            
+            return response()->json([
+                'status' => true,
+                'message' => 'Book deleted successfully'
+            ], 200);
+        } catch (\Throwable $th) {
+            return response()->json([
+                'status' => false,
+                'message' => 'Server error',
+                'error' => $th->getMessage()
+            ], 500);
+        }
+    }
+    
+    /**
+     * Get a specific book by ID with caching
+     */
+    public function getBook($id)
+    {
+        try {
+            // Try to get from cache first (cache for 30 minutes)
+            $book = Cache::remember("book_{$id}", 1800, function () use ($id) {
+                return Book::find($id);
+            });
+            
+            if (!$book) {
+                return response()->json([
+                    'status' => false,
+                    'message' => 'Book not found'
+                ], 404);
+            }
+            
+            return response()->json([
+                'status' => true,
+                'message' => 'Book retrieved successfully',
+                'data' => $book
+            ], 200);
+        } catch (\Throwable $th) {
+            return response()->json([
+                'status' => false,
+                'message' => 'Server error',
+                'error' => $th->getMessage()
+            ], 500);
+        }
+    }
+    
+    /**
+     * Check book availability by ISBN, ID, title, or author
+     * 
+     * @param Request $request
+     * @return \Illuminate\Http\JsonResponse
+     */
+    public function checkAvailability(Request $request)
+    {
+        try {
+            $request->validate([
+                'type' => 'required|in:isbn,book_id,title,author',
+                'value' => 'required|string',
+            ]);
+            
+            $type = $request->type;
+            $value = $request->value;
+            
+            $query = Book::query();
+            
+            switch ($type) {
+                case 'isbn':
+                    $query->where('isbn', $value);
+                    break;
+                case 'book_id':
+                    $query->where('book_id', $value);
+                    break;
+                case 'title':
+                    $query->where('title', 'like', '%' . $value . '%');
+                    break;
+                case 'author':
+                    $query->where('author', 'like', '%' . $value . '%');
+                    break;
+            }
+            
+            $books = $query->get();
+            
+            if ($books->isEmpty()) {
+                return response()->json([
+                    'status' => 'error',
+                    'message' => 'No books found matching the criteria'
+                ], 404);
+            }
+            
+            $booksWithAvailability = $books->map(function($book) {
+                $isAvailable = !IssuedBook::where('book_id', $book->book_id)
+                    ->where('is_returned', false)
+                    ->exists();
+                
+                $data = [
+                    'book_id' => $book->book_id, // <-- FIXED HERE
+                    'title' => $book->title,
+                    'author' => $book->author,
+                    'isbn' => $book->isbn,
+                    'is_available' => $isAvailable,
+                ];
+                
+                if ($isAvailable) {
+                    $data = array_merge($data, [
+                        'publisher' => $book->publisher,
+                        'publication_year' => $book->publication_year,
+                        'edition' => $book->edition ?? null,
+                        'category' => $book->category,
+                        'description' => $book->description,
+                    ]);
+                }
+                
+                return $data;
+            });
+            
+            return response()->json([
+                'status' => 'success',
+                'data' => $booksWithAvailability,
+                'message' => $booksWithAvailability->contains('is_available', true) 
+                    ? 'Books available for checkout' 
+                    : 'Sorry, no books are currently available for checkout'
+            ], 200);
+            
+        } catch (\Exception $e) {
+            return response()->json([
+                'status' => 'error',
+                'message' => 'Failed to check book availability',
+                'error' => $e->getMessage()
+            ], 500);
+        }
+    }
+    
+    /**
+     * Return a book that was previously issued
+     * 
+     * @param Request $request
+     * @return \Illuminate\Http\JsonResponse
+     */
+    public function returnBook(Request $request)
+    {
+        try {
+            // Validate request
+            $request->validate([
+                'issue_id' => 'required|exists:issued_books,issue_id',
+                'return_date' => 'required|date',
+                'remarks' => 'nullable|string'
+            ]);
+
+            // Find the issued book record
+            $issuedBook = IssuedBook::find($request->issue_id);
+            
+            if (!$issuedBook) {
+                return response()->json([
+                    'status' => false,
+                    'message' => 'Issued book record not found'
+                ], 404);
+            }
+
+            // Check if book is already returned
+            if ($issuedBook->is_returned) {
+                return response()->json([
+                    'status' => false,
+                    'message' => 'This book has already been returned'
+                ], 400);
+            }
+
+            // Parse dates for fine calculation
+            $dueDate = \Carbon\Carbon::parse($issuedBook->due_date);
+            $returnDate = \Carbon\Carbon::parse($request->return_date);
+            
+            // Calculate fine if book is returned late (₹10 per day)
+            $fineAmount = 0;
+            if ($returnDate->gt($dueDate)) {
+                $daysLate = $returnDate->diffInDays($dueDate);
+                $fineAmount = $daysLate * 10; // ₹10 per day
+            }
+
+            // Update the issued book record
+            $issuedBook->update([
+                'return_date' => $request->return_date,
+                'is_returned' => true,
+                'fine_amount' => $fineAmount,
+                'remarks' => $request->remarks ?? $issuedBook->remarks
+            ]);
+
+            // Reload the relationships for response
+            $issuedBook->load(['book', 'user']);
+
+            return response()->json([
+                'status' => true,
+                'message' => $fineAmount > 0 
+                    ? "Book returned successfully. Fine amount: ₹{$fineAmount}" 
+                    : "Book returned successfully",
+                'data' => $issuedBook
+            ], 200);
+
+        } catch (\Exception $e) {
+            return response()->json([
+                'status' => false,
+                'message' => 'Failed to process book return',
+                'error' => $e->getMessage()
+            ], 500);
+        }
+    }
+    
+    /**
+     * Get all books issued to a user with fine calculations
+     * 
+     * @param Request $request
+     * @return \Illuminate\Http\JsonResponse
+     */
+    public function getUserIssuedBooks(Request $request)
+    {
+        try {
+            // Validate request
+            $request->validate([
+                'library_id' => 'required|string',
+            ]);
+
+            // Find user by library ID
+            $user = User::where('library_id', $request->library_id)->first();
+            
+            if (!$user) {
+                return response()->json([
+                    'status' => false,
+                    'message' => 'User not found with the provided library ID'
+                ], 404);
+            }
+
+            // Get all books issued to this user
+            $issuedBooks = IssuedBook::with('book')
+                ->where('user_id', $user->id)
+                ->orderBy('is_returned', 'asc')
+                ->orderBy('due_date', 'asc')
+                ->get();
+            
+            if ($issuedBooks->isEmpty()) {
+                return response()->json([
+                    'status' => true,
+                    'message' => 'No books have been issued to this user',
+                    'data' => [
+                        'user' => [
+                            'id' => $user->id,
+                            'name' => $user->name,
+                            'library_id' => $user->library_id,
+                            'email' => $user->email,
+                        ],
+                        'issued_books' => []
+                    ]
+                ], 200);
+            }
+
+            // Calculate current fines for unreturned books
+            $today = \Carbon\Carbon::now()->startOfDay();
+            $booksWithFines = $issuedBooks->map(function($issuedBook) use ($today) {
+                $fineAmount = $issuedBook->fine_amount;
+                $dueDate = \Carbon\Carbon::parse($issuedBook->due_date);
+                $status = 'On Time';
+                
+                // Only calculate fine for books not returned yet
+                if (!$issuedBook->is_returned) {
+                    if ($today->gt($dueDate)) {
+                        $daysLate = $today->diffInDays($dueDate);
+                        $fineAmount = $daysLate * 10; // ₹10 per day
+                        $status = 'Overdue';
+                    } else {
+                        $status = 'Issued';
+                    }
+                } else {
+                    $status = 'Returned';
+                    $returnDate = \Carbon\Carbon::parse($issuedBook->return_date);
+                    if ($returnDate->gt($dueDate)) {
+                        $status = 'Returned Late';
+                    }
+                }
+                
+                return [
+                    'id' => $issuedBook->id,
+                    'book_id' => $issuedBook->book_id,
+                    'book_title' => $issuedBook->book->title,
+                    'book_author' => $issuedBook->book->author,
+                    'book_isbn' => $issuedBook->book->isbn,
+                    'issue_date' => $issuedBook->issue_date,
+                    'due_date' => $issuedBook->due_date,
+                    'return_date' => $issuedBook->return_date,
+                    'is_returned' => $issuedBook->is_returned,
+                    'fine_amount' => $fineAmount,
+                    'status' => $status,
+                    'remarks' => $issuedBook->remarks,
+                ];
+            });
+
+            // Calculate total fine
+            $totalFine = $booksWithFines->sum('fine_amount');
+
+            return response()->json([
+                'status' => true,
+                'message' => 'Books issued to user retrieved successfully',
+                'data' => [
+                    'user' => [
+                        'id' => $user->id,
+                        'name' => $user->name,
+                        'library_id' => $user->library_id,
+                        'email' => $user->email,
+                    ],
+                    'total_fine' => $totalFine,
+                    'issued_books' => $booksWithFines
+                ]
+            ], 200);
+
+        } catch (\Exception $e) {
+            return response()->json([
+                'status' => false,
+                'message' => 'Failed to retrieve issued books',
+                'error' => $e->getMessage()
+            ], 500);
+    }
+}
+    
+    /**
+     * Helper method to clear book cache
+     */
+    private function clearBookCache($courseId = null, $semester = null)
+    {
+        // Clear course-specific cache
+        if ($courseId && $semester) {
+            Cache::forget("books_{$courseId}_{$semester}");
+        }
+        
+        if ($courseId) {
+            Cache::forget("books_{$courseId}_all");
+        }
+        
+        if ($semester) {
+            Cache::forget("books_all_{$semester}");
+        }
+        
+        // Clear general books cache
+        Cache::forget("books_all_all");
+    }
+
+    public function getBookById($id)
+    {
+        try {
+            $book = Book::find($id); // This will now look for book_id = $id
+            
+            // Rest of your method
+        } catch (\Exception $e) {
+            // Error handling
+        }
+    }
+    
+    public function addBook(Request $request)
+    {
+        try {
+            // Validation...
+            
+            // If linking to a course, use the correct field
+            $courseId = null;
+            if ($request->has('course_code')) {
+                $course = Course::where('course_code', $request->course_code)->first();
+                if ($course) {
+                    $courseId = $course->course_id;
+                }
+            }
+            
+            $book = Book::create([
+                'title' => $request->title,
+                'author' => $request->author,
+                'course_id' => $courseId,
+                // other fields...
+            ]);
+            
+            // Rest of your method
+        } catch (\Exception $e) {
+            // Error handling
+        }
+    }
+}
